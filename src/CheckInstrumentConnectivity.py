@@ -1,7 +1,7 @@
 """
-Standalone connectivity check for the R2FLight measurement instruments --
+Standalone connectivity check for the DualFreqBridge measurement instruments --
 checks the signal generators (33500B) and DAQ973A DVM (VISA/USB-TMC),
-independently of running the full R2FLight.pyw GUI app.
+independently of running the full DualFreqBridge.pyw GUI app.
 
 Usage:
     python CheckInstrumentConnectivity.py

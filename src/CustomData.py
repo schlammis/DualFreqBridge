@@ -1,4 +1,4 @@
-import R2FLightAux
+import DualFreqBridgeAux
 import numpy as np
 from dataclasses import dataclass
 
@@ -11,6 +11,10 @@ IMPEDANCE_PRESETS = {
     '10 pF':   ('C', 10e-12),
     '1 MOhm':  ('R', 1e6),
     '100 kOhm': ('R', 100e3),
+    '10 kOhm':  ('R', 10e3),
+    # quantized Hall resistance on the i=2 plateau: R_K/2 = h/(2e^2),
+    # exact in the 2019 SI (h, e fixed) -- 12906.4037... Ohm
+    'QHR k=2': ('R', 6.62607015e-34 / (2 * 1.602176634e-19**2)),
 }
 
 
@@ -29,8 +33,15 @@ def snap_ratio_prefactor(ratio):
     (R:R or C:C) comparisons land on the real axis; mixed-type (R:C or C:R)
     comparisons land on the imaginary axis, since Z_C is purely imaginary
     and Z_R is purely real. This is what the ratio should be by design; the
-    caller reports how far the actual measurement deviates from it."""
+    caller reports how far the actual measurement deviates from it.
+
+    Only snaps when the ratio is within 1% of a power of ten. Otherwise
+    (e.g. QHR R_K/2 vs 100 kOhm = 0.129..., or a C vs an R at an arbitrary
+    fsig) the nominal ratio itself is the design value -- snapping it to
+    0.1 would report a fake ~29% deviation."""
     mag = 10 ** round(np.log10(abs(ratio)))
+    if abs(abs(ratio) / mag - 1) > 0.01:
+        mag = abs(ratio)
     if abs(ratio.real) >= abs(ratio.imag):
         return complex(mag * np.sign(ratio.real), 0.0)
     return complex(0.0, mag * np.sign(ratio.imag))
@@ -48,11 +59,11 @@ class SampleData:
         self.fline = fline
 
     def findf(self):
-        self.fmin, self.fline = R2FLightAux.get_f(self.data,self.fsamp,self.fsig,Nhars=self.Nhars)
+        self.fmin, self.fline = DualFreqBridgeAux.get_f(self.data,self.fsamp,self.fsig,Nhars=self.Nhars)
         return self.fmin, self.fline
 
     def fit(self):
-        self.Vc, self.fv,self.c2,self.rss = R2FLightAux.fit_sine_cplx(
+        self.Vc, self.fv,self.c2,self.rss = DualFreqBridgeAux.fit_sine_cplx(
             self.data,self.fsamp,self.fmin,self.fline,Nhars=self.Nhars)
 
 
@@ -140,7 +151,7 @@ class NPoints:
                 self.raw8[i,j] =  self.Data[i].Data[j].Vc*cf
             self.ctrl[i,0] =self.Data[i].V1c
             self.ctrl[i,1] =self.Data[i].V2c
-        # Fitted frequency (R2FLightAux.get_f's best_fsig, found per-point
+        # Fitted frequency (DualFreqBridgeAux.get_f's best_fsig, found per-point
         # from channel 0's own data -- see FourChannels/SampleData.findf),
         # averaged over the cycle. Res['fsig'] stays the nominal/commanded
         # value throughout -- it's still needed as get_f's search-bracket
@@ -194,15 +205,15 @@ class NPoints:
         # V1 (raw channel 0) ellipse, fit per switch state -- scatter-tab
         # display only, purely a visual check on the raw trajectory shape.
         # V1 carries the modulation now; V2 is held constant.
-        self.V1ElliA = R2FLightAux.ComplexEllipse.fit_from_cmplx_points(self.raw8A[:,0])
-        self.V1ElliB = R2FLightAux.ComplexEllipse.fit_from_cmplx_points(self.raw8B[:,0])
+        self.V1ElliA = DualFreqBridgeAux.ComplexEllipse.fit_from_cmplx_points(self.raw8A[:,0])
+        self.V1ElliB = DualFreqBridgeAux.ComplexEllipse.fit_from_cmplx_points(self.raw8B[:,0])
 
         # Z_DUT/mratio1 comes from a linear regression of eta1 on eta3 for
         # each switch state, then averaging the two results. (The scatter
         # tab computes its own fitted-eta1 overlay live from partial data,
-        # using this same regression -- see R2FLightAux.fit_eta_regression.)
-        mgain1A, mratio1A = R2FLightAux.fit_eta_regression(self.eta1A,self.eta3A)
-        mgain1B, mratio1B = R2FLightAux.fit_eta_regression(self.eta1B,self.eta3B)
+        # using this same regression -- see DualFreqBridgeAux.fit_eta_regression.)
+        mgain1A, mratio1A = DualFreqBridgeAux.fit_eta_regression(self.eta1A,self.eta3A)
+        mgain1B, mratio1B = DualFreqBridgeAux.fit_eta_regression(self.eta1B,self.eta3B)
 
         self.Res['mratio1A'] = mratio1A
         self.Res['mratio1B'] = mratio1B

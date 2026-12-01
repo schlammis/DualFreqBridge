@@ -14,8 +14,8 @@ from matplotlib.lines import Line2D
 import spectral3
 from Meas3 import Meas
 import CustomData
-import R2FConfig
-import R2FLightAux
+import DualFreqBridgeConfig
+import DualFreqBridgeAux
 from TZA import TZA
 import mystat
 
@@ -128,7 +128,7 @@ class MainWindow(QMainWindow):
     # below this the dither is too small for the eta1/eta3 regression to see
     # over noise (confirmed 11/24: stuck at 0.00024 V -- 50x below this --
     # produced a degenerate, near-1D eta3 scatter and a wildly noisy fit)
-    _MODDEPTH_ABS_MIN = 0.1 * R2FConfig.CFG.std['MODDEPTH']
+    _MODDEPTH_ABS_MIN = 0.1 * DualFreqBridgeConfig.CFG.std['MODDEPTH']
     # upper bound on MODDEPTH, scaled to how large V1 itself currently is.
     # 0.012 V (the default) is a sensible dither when V1 is several volts,
     # as in the 11/24 run -- but the same absolute dither would be a much
@@ -148,19 +148,29 @@ class MainWindow(QMainWindow):
     # (V3 = 100 kOhm) and let auto-step/the operator raise it from there
     _TZA_STARTUP_GAIN = 3
 
-    # V2's starting amplitude and the |V1| ceiling used by the
-    # balance-estimate loop are both hardware-range-dependent (tied to the
-    # DVM's ACQ3:VOLT input range on channels 101/102) -- persisted in
-    # R2FLight.ini (V2AMPSTART/V1AMPMAX) rather than hardcoded here, so they
-    # can be retuned without a code change (see _compute_balance_v1v2())
+    # the "large voltage" (V2AMPSTART -- the larger of |V1|,|V2| is always
+    # set to it) is hardware-range-dependent (tied to the DVM's ACQ3:VOLT
+    # input range on channels 101/102) -- persisted in DualFreqBridge.ini
+    # rather than hardcoded here, so it can be retuned without a code
+    # change (see _compute_balance_v1v2())
 
     # default V1AMPMAX applied whenever the REF/DUT dropdown changes --
     # but only if the user hasn't already put their own V1AMPMAX in
-    # R2FLight.ini (see CFG.was_explicitly_set and _apply_v1ampmax_default):
+    # DualFreqBridge.ini (see CFG.was_explicitly_set and _apply_v1ampmax_default):
     # a fresh ini should pick up 6.2 V for whatever REF/DUT is chosen, but
     # once someone has hand-tuned it for their hardware, preset changes must
     # never silently clobber that again
     _V1AMPMAX_PRESET_DEFAULT = 6.2
+
+    # QHR voltage limit (front-panel "QHR max", ini QHRVMAX, in Vpp like
+    # every other generator amplitude here -- VOLT:UNIT VPP in Meas3):
+    # the large voltage is chosen so the QHR's branch sits this fraction
+    # below the limit, minus the worst-case swing the modulation ellipse
+    # (MODDEPTH ceiling) plus the V1 exploration probe (0.5*MODDEPTH) can
+    # add on top -- but only when the QHR is on the modulated V1 (DUT)
+    # side; V2 is held constant. Meas3.prepForMeas clamps hard at the
+    # limit itself as a last line of defence.
+    _QHR_SAFETY_FRAC = 0.02
 
     def __init__(self, mutex):
         super().__init__()
@@ -187,7 +197,7 @@ class MainWindow(QMainWindow):
         self._partial_eta3B = []
         self.mutex = mutex
         self.thread = QThread()
-        self.cfg = R2FConfig.CFG()
+        self.cfg = DualFreqBridgeConfig.CFG()
         self.Npts = self.cfg.getintkey('NPTS')  # number of points in one full ellipse sweep (one switch position)
         self.fsig = self.cfg.getfloatkey('FSIG')
         self.v2ang = self.cfg.getfloatkey('V2ANG')  # V2 phase relative to V1, degrees (90 = pure quadrature)
@@ -244,7 +254,7 @@ class MainWindow(QMainWindow):
             print(f'TZA: {e}')
 
         self._setup_ui()
-        self.myprint("Welcome to R2FNw")
+        self.myprint("Welcome to DualFreqBridge")
         if self.tza is None:
             self.myprint("WARNING: TZA amplifier not found on any COM port")
         self.myprint(f'auto-increase TZA gain: {"ON" if self.cbAutoTZA.isChecked() else "OFF"}')
@@ -255,7 +265,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _setup_ui(self):
-        self.setWindowTitle('R2FNw')
+        self.setWindowTitle('DualFreqBridge')
 
         # --- plot grids ---
         self.rawplots = np.empty((2, 2), dtype=object)
@@ -393,6 +403,24 @@ class MainWindow(QMainWindow):
         self.laRatio = QLabel()
         vlayout.addWidget(self.laRatio)
 
+        vlayout.addWidget(QLabel('QHR max voltage:'))
+        self.sbQhrMax = QDoubleSpinBox()
+        self.sbQhrMax.setRange(0.01, 10.0)
+        self.sbQhrMax.setDecimals(3)
+        self.sbQhrMax.setSingleStep(0.1)
+        self.sbQhrMax.setSuffix(' Vpp')
+        self.sbQhrMax.setValue(self.cfg.getfloatkey('QHRVMAX'))
+        self.sbQhrMax.setToolTip('Upper limit for the generator amplitude across the QHR branch.\n'
+                                 'The large voltage (V2AMPSTART) is reduced at Start so the QHR\n'
+                                 'stays safely below this, including the modulation swing.')
+        vlayout.addWidget(self.sbQhrMax)
+        self.laQhr = QLabel()
+        self.laQhr.setWordWrap(True)
+        vlayout.addWidget(self.laQhr)
+        # created before the REF/DUT presets are applied below, since
+        # _apply_*_preset refreshes laQhr
+        self.sbQhrMax.valueChanged.connect(self._on_qhr_max_changed)
+
         self.cbRef.currentTextChanged.connect(self._apply_ref_preset)
         self.cbDut.currentTextChanged.connect(self._apply_dut_preset)
         # set from the persisted selection with signals blocked (setCurrentText
@@ -437,7 +465,7 @@ class MainWindow(QMainWindow):
         self.statusBar = QStatusBar()
         self.setStatusBar(self.statusBar)
         self.statusBar.addPermanentWidget(sb_widget)
-        self.statusBar.showMessage('Welcome to R2FNw', 5000)
+        self.statusBar.showMessage('Welcome to DualFreqBridge', 5000)
 
         # --- signals ---
         self.buQuit.clicked.connect(self.finishUp)
@@ -483,7 +511,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _cfg_key_kind(key):
-        val = R2FConfig.CFG.std[key]
+        val = DualFreqBridgeConfig.CFG.std[key]
         if isinstance(val, float):
             return 'float'
         if isinstance(val, str):
@@ -499,11 +527,11 @@ class MainWindow(QMainWindow):
         return self.cfg.getintkey(key)
 
     def _build_config_widget(self):
-        """Builds an editable form for the keys in R2FLight.ini."""
+        """Builds an editable form for the keys in DualFreqBridge.ini."""
         widget = QWidget()
         form = QFormLayout()
         fields = {}
-        for key in sorted(R2FConfig.CFG.std):
+        for key in sorted(DualFreqBridgeConfig.CFG.std):
             edit = QLineEdit(str(self._cfg_get(key)))
             form.addRow(key, edit)
             fields[key] = edit
@@ -562,7 +590,7 @@ class MainWindow(QMainWindow):
                 self.cfg.setintkey(key, val)
             self.cfg.mark_explicit(key)
             edit.setText(str(val))
-        self.myprint('Config saved to R2FLight.ini')
+        self.myprint('Config saved to DualFreqBridge.ini')
 
     # ------------------------------------------------------------------
     # Measurement loop
@@ -909,6 +937,7 @@ class MainWindow(QMainWindow):
         V2, dV, g1, g2 = self._v2_complex(), self.cfg.getfloatkey('MODDEPTH'), 1, 1
         modulation = not self.cbModOff.isChecked()
         self.mydvm.storeV(V1_straight, V1_cross, V2, dV, self.fsig, g1, g2, modulation=modulation)
+        self.mydvm.qhr_limit = self._qhr_limit()
 
         self.mydvm.dataReady.connect(self.onNewData)
         self.mydvm.dataSetReady.connect(self.onNewSet)
@@ -1053,6 +1082,7 @@ class MainWindow(QMainWindow):
         self.myprint(f'Reference set to {label} ({ref_type}, {ref_value:.6g})')
         self._update_ratio_label()
         self._apply_v1ampmax_default()
+        self._update_qhr_label()
 
     def _apply_dut_preset(self, label):
         """Persist the DUT-component selection. Metadata/logging + the
@@ -1063,11 +1093,12 @@ class MainWindow(QMainWindow):
         self.myprint(f'DUT set to {label} ({dut_type}, {dut_value:.6g})')
         self._update_ratio_label()
         self._apply_v1ampmax_default()
+        self._update_qhr_label()
 
     def _apply_v1ampmax_default(self):
         """Set V1AMPMAX to _V1AMPMAX_PRESET_DEFAULT whenever REF/DUT changes
         -- unless the user has already put their own V1AMPMAX in
-        R2FLight.ini (directly, or via the config tab), in which case that
+        DualFreqBridge.ini (directly, or via the config tab), in which case that
         value is left alone for good (see CFG.was_explicitly_set)."""
         if self.cfg.was_explicitly_set('V1AMPMAX'):
             return
@@ -1089,27 +1120,22 @@ class MainWindow(QMainWindow):
         V1'/V2' = -Z_DUT/Z_REF (see derivation), and V1'~=V1, V2'~=V2 is a
         good enough starting approximation (the "adjust V1 (null eta3)"
         feedback refines it further from real data once cycles start).
-        V2 starts at the V2AMPSTART ini setting; if that implies |V1| >
-        V1AMPMAX, V2 is stepped down by 10x and V1 recomputed, until |V1| <
-        V1AMPMAX. Both are hardware-range-dependent (the DVM's ACQ3:VOLT
-        input range on channels 101/102), hence configurable rather than
-        hardcoded."""
+        Whichever of V1/V2 is larger is set to exactly V2AMPSTART (the
+        "large voltage", 6.2 V by default -- hardware-range-dependent via
+        the DVM's ACQ3:VOLT input range on channels 101/102, hence
+        configurable); the other follows from the nominal ratio. So
+        |Z_DUT| <= |Z_REF| gives |V2| = 6.2 V, and |Z_DUT| > |Z_REF| gives
+        |V1| = 6.2 V with V2 scaled down accordingly."""
         ref_type, ref_value = CustomData.IMPEDANCE_PRESETS[self.cfg.getstrkey('REFPRESET')]
         dut_type, dut_value = CustomData.IMPEDANCE_PRESETS[self.cfg.getstrkey('DUTPRESET')]
         z_ref = CustomData.nominal_impedance(ref_type, ref_value, self.fsig)
         z_dut = CustomData.nominal_impedance(dut_type, dut_value, self.fsig)
 
-        v1_max = self.cfg.getfloatkey('V1AMPMAX')
-        v2amp = self.cfg.getfloatkey('V2AMPSTART')
-        for _ in range(10):
-            V2 = complex(v2amp, 0.0)
-            V1 = -V2 * (z_dut / z_ref)
-            if abs(V1) < v1_max:
-                break
-            v2amp /= 10.0
-        else:
-            self.myprint(f'WARNING: could not bring |V1| under {v1_max:g} V after 10 reductions '
-                          f'of V2 -- using the last estimate anyway')
+        v_large = self._large_voltage()
+        ratio = z_dut / z_ref          # V1 = -V2 * ratio at balance
+        v2amp = v_large if abs(ratio) <= 1 else v_large / abs(ratio)
+        V2 = complex(v2amp, 0.0)
+        V1 = -V2 * ratio
 
         self.v2amp = v2amp
         self.v2ang = 0.0
@@ -1123,6 +1149,72 @@ class MainWindow(QMainWindow):
                      f'V2 = {V2.real:+.4f}{V2.imag:+.4f}j V')
         self._update_v1amp_label()
         self._update_angle_label()
+
+    def _qhr_side(self):
+        """Which generator channel drives the QHR: 1 (V1, QHR is the DUT),
+        2 (V2, QHR is the REF), or None if neither preset is a QHR. Also
+        returns |Z_QHR|/max(|Z_REF|,|Z_DUT|) -- the QHR branch's share of
+        the large voltage, since at balance each branch voltage is
+        proportional to its own impedance."""
+        ref_label = self.cfg.getstrkey('REFPRESET')
+        dut_label = self.cfg.getstrkey('DUTPRESET')
+        z_ref = abs(CustomData.nominal_impedance(*CustomData.IMPEDANCE_PRESETS[ref_label], self.fsig))
+        z_dut = abs(CustomData.nominal_impedance(*CustomData.IMPEDANCE_PRESETS[dut_label], self.fsig))
+        z_max = max(z_ref, z_dut)
+        if dut_label.startswith('QHR'):
+            return 1, z_dut / z_max
+        if ref_label.startswith('QHR'):
+            return 2, z_ref / z_max
+        return None, None
+
+    def _qhr_headroom(self, side):
+        """Volts (pp) kept free above the QHR branch's center amplitude:
+        a fixed fraction of the limit, plus -- on the modulated V1 side
+        only -- the largest ellipse semi-major axis (MODDEPTH ceiling) and
+        the exploration probe on top of it."""
+        vmax = self.cfg.getfloatkey('QHRVMAX')
+        headroom = self._QHR_SAFETY_FRAC * vmax
+        if side == 1:
+            headroom += (1 + self._V1_PROBE_SIZE_FRAC) * self._MODDEPTH_CEIL_HIGH
+        return headroom
+
+    def _large_voltage(self):
+        """V2AMPSTART, reduced if needed so the QHR branch stays below
+        QHRVMAX by _qhr_headroom()."""
+        v_large = self.cfg.getfloatkey('V2AMPSTART')
+        side, share = self._qhr_side()
+        if side is None:
+            return v_large
+        vmax = self.cfg.getfloatkey('QHRVMAX')
+        v_qhr_allowed = vmax - self._qhr_headroom(side)
+        if v_qhr_allowed <= 0:
+            self.myprint(f'WARNING: QHR max {vmax:g} Vpp leaves no room for the modulation '
+                         f'headroom ({self._qhr_headroom(side):.4f} Vpp) -- raise the limit')
+            v_qhr_allowed = 0.5 * vmax
+        return min(v_large, v_qhr_allowed / share)
+
+    def _qhr_limit(self):
+        """(channel, Vpp limit) for Meas3's hard clamp, or None."""
+        side, _ = self._qhr_side()
+        return None if side is None else (side, self.cfg.getfloatkey('QHRVMAX'))
+
+    def _on_qhr_max_changed(self, value):
+        self.cfg.setfloatkey('QHRVMAX', value)
+        self._update_qhr_label()
+
+    def _update_qhr_label(self):
+        if not hasattr(self, 'laQhr'):
+            return
+        side, share = self._qhr_side()
+        if side is None:
+            self.laQhr.setText('(no QHR selected -- limit not used)')
+            return
+        v_qhr = self._large_voltage() * share
+        r_qhr = CustomData.IMPEDANCE_PRESETS[
+            self.cfg.getstrkey('DUTPRESET' if side == 1 else 'REFPRESET')][1]
+        v_rms = v_qhr / (2 * np.sqrt(2))
+        self.laQhr.setText(f'QHR on V{side}: {v_qhr:.4f} Vpp\n'
+                           f'= {v_rms:.4f} V rms, {v_rms / r_qhr * 1e6:.3f} \u00b5A rms')
 
     def _nominal_ratio_prefactor(self):
         """The clean nominal design ratio (10, j, 0.1j, ... via
@@ -1177,12 +1269,10 @@ class MainWindow(QMainWindow):
         whole month). self.yyyymmdir: where run*.dat/raw*.dat/etc. go,
         nested per-day since there can be many of them."""
         tnow = time.localtime()
-        self.monthdir = os.path.join(r'c:\DATA\R2F', time.strftime('%Y%m', tnow))
-        if not os.path.isdir(self.monthdir):
-            os.mkdir(self.monthdir)
+        self.monthdir = os.path.join(r'C:\Stephan\data', time.strftime('%Y%m', tnow))
+        os.makedirs(self.monthdir, exist_ok=True)
         bd = os.path.join(self.monthdir, time.strftime('%Y%m%d', tnow))
-        if not os.path.isdir(bd):
-            os.mkdir(bd)
+        os.makedirs(bd, exist_ok=True)
         self.yyyymmdir = bd
 
     def _create_run_files(self):
@@ -1578,9 +1668,9 @@ class MainWindow(QMainWindow):
         # live from partial data per switch state as soon as each has that
         # many -- it doesn't wait for the cycle (or even that switch state's
         # own sweep) to finish.
-        mgain1A, mratio1A = R2FLightAux.fit_eta_regression(eta1A, eta3A)
+        mgain1A, mratio1A = DualFreqBridgeAux.fit_eta_regression(eta1A, eta3A)
         eta1A_fit = mgain1A*eta3A - mratio1A if mgain1A is not None else np.array([])
-        mgain1B, mratio1B = R2FLightAux.fit_eta_regression(eta1B, eta3B)
+        mgain1B, mratio1B = DualFreqBridgeAux.fit_eta_regression(eta1B, eta3B)
         eta1B_fit = mgain1B*eta3B - mratio1B if mgain1B is not None else np.array([])
         self._plot_switch_points(self.scatterplots[1, 0].canvas.ax1, eta1A_fit, eta1B_fit, 'r', filled=True)
         self._add_marker_legend(self.scatterplots[1, 0].canvas.ax1, 'r', show_fit=True)
@@ -1780,7 +1870,7 @@ class MainWindow(QMainWindow):
         t  = time.time() - self.t0
         t1 = n.strftime('%H:%M:%S') + f' >{t:8.1f} < : ' + newtext
         t2 = n.strftime('%m/%d') + ' ' + t1 + '\n'
-        fn = 'R2FLight_' + n.strftime('%m%d%Y') + '.LOG'
+        fn = 'DualFreqBridge_' + n.strftime('%m%d%Y') + '.LOG'
         if self.monthdir:
             # queue this line, then try to flush everything pending (this
             # line plus any earlier ones a lock held back) -- myprint() is
@@ -1859,7 +1949,7 @@ def excepthook(exc_type, exc_value, exc_tb):
         target_dir = window.yyyymmdir
     except Exception:
         target_dir = '.'
-    fn = 'R2FNw_errlog_' + now.strftime('%Y%m%d_%H%M%S') + '.dat'
+    fn = 'DualFreqBridge_errlog_' + now.strftime('%Y%m%d_%H%M%S') + '.dat'
     with open(os.path.join(target_dir, fn), 'w') as fi:
         fi.write(f"error caught at {now}:\n")
         fi.write("error message:\n" + tb)
@@ -1868,7 +1958,7 @@ def excepthook(exc_type, exc_value, exc_tb):
 
 if __name__ == '__main__':
     mutex = QMutex()
-    myappid = 'r2fnw.measurement.app.1'
+    myappid = 'dualfreqbridge.measurement.app.1'
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
     app = QApplication(sys.argv)
     sys.excepthook = excepthook

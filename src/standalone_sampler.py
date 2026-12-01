@@ -9,8 +9,8 @@ This reuses Meas3.Meas directly for the connection, SCPI setup, and
 signal-generator/relay-switch logic (_connect_to_instruments, precmd,
 prepForMeas, sendtrig) -- NOT a hand-copied reimplementation -- so every
 setting (SAMPCOUNT, SETTLE, ACQ3:VOLT ranges, fsamp, V1/V2 amplitude and
-phase) is guaranteed identical to whatever R2FLight.pyw/Meas3.py currently
-use, read from the same R2FLight.ini. It skips the full ellipse-modulation
+phase) is guaranteed identical to whatever DualFreqBridge.pyw/Meas3.py currently
+use, read from the same DualFreqBridge.ini. It skips the full ellipse-modulation
 + regression-fit pipeline in Meas.start(), since this tool just wants raw
 channel data with the relay flipped, not a Z_DUT measurement.
 
@@ -21,7 +21,7 @@ Usage:
     --points-per-switch  how many consecutive points before flipping the
                           relay (default 1 -- alternates every point)
     --outdir             where to write the .npz file (default
-                          C:\\DATA\\R2F\\standalone)
+                          C:\\Stephan\\data\\standalone)
 """
 import argparse
 import os
@@ -31,16 +31,16 @@ import time
 import numpy as np
 from PyQt5.QtCore import QCoreApplication, QMutex
 
-import R2FConfig
+import DualFreqBridgeConfig
 from Meas3 import Meas
 
 
 class _MinimalParent:
     """Just enough of MainWindow's interface for Meas3.Meas to run outside
-    the GUI: .cfg gives it the SAME R2FLight.ini settings the app uses,
+    the GUI: .cfg gives it the SAME DualFreqBridge.ini settings the app uses,
     .myprint is a plain timestamped console print."""
     def __init__(self):
-        self.cfg = R2FConfig.CFG()
+        self.cfg = DualFreqBridgeConfig.CFG()
         self.t0 = time.time()
 
     def myprint(self, text):
@@ -52,7 +52,7 @@ def main():
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--npoints', type=int, default=20)
     ap.add_argument('--points-per-switch', type=int, default=1)
-    ap.add_argument('--outdir', default=r'C:\DATA\R2F\standalone')
+    ap.add_argument('--outdir', default=r'C:\Stephan\data\standalone')
     args = ap.parse_args()
 
     # Meas is a QObject (uses pyqtSignal.emit() internally) -- needs a Qt
@@ -65,7 +65,7 @@ def main():
     meas = Meas(QMutex(), parent, NDpts=1)
 
     # same V1/V2/fsig/modulation the GUI would use for the *current* ini
-    # settings -- V2AMPSTART is the same starting point R2FLight.pyw's
+    # settings -- V2AMPSTART is the same starting point DualFreqBridge.pyw's
     # _compute_balance_v1v2() uses at Start (V2's actual amplitude isn't
     # itself persisted, since that method may step it down from here)
     fsig  = cfg.getfloatkey('FSIG')

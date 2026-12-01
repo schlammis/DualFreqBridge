@@ -3,6 +3,15 @@ import scipy.optimize
 from dataclasses import dataclass
 
 
+def _harmonic_hits_line(fh, fline, fbin):
+    """True if a signal harmonic fh lies within 2 FFT bins of the line
+    frequency or its 2nd harmonic, which the fit already models. At low
+    fsig this happens exactly (e.g. 6*10 Hz = 60 Hz): the two column pairs
+    become (nearly) collinear and trade amplitude arbitrarily, so the
+    signal harmonic is dropped and the line term absorbs it."""
+    return abs(fh - fline) < 2 * fbin or abs(fh - 2 * fline) < 2 * fbin
+
+
 def fit_sine_cplx(y, fsamp, fsig, fline=60, Nhars=1, use_hann=True, chunk_periods=0, cache=None):
     """
     Fits a sine wave with a DC offset to the data.
@@ -38,6 +47,8 @@ def fit_sine_cplx(y, fsamp, fsig, fline=60, Nhars=1, use_hann=True, chunk_period
                 np.cos(wt / 2), np.sin(wt / 2),
                 np.cos(wlf), np.sin(wlf), np.cos(2*wlf), np.sin(2*wlf)]
         for h in range(2, Nhars + 1):
+            if _harmonic_hits_line(h * fsig, fline, fsamp / n):
+                continue
             cols.extend([np.cos(h * wt), np.sin(h * wt)])
         # If any line harmonic falls within fline/2 of fsig, add it explicitly so it
         # doesn't leak into the signal estimate (e.g. 42×60=2520 Hz near 2512 Hz).
@@ -222,6 +233,8 @@ def build_fit_cache(fsamp, fsig, fline, n, Nhars, use_hann=True, chunk_periods=0
             np.cos(wt / 2), np.sin(wt / 2),
             np.cos(wlf), np.sin(wlf), np.cos(2*wlf), np.sin(2*wlf)]
     for h in range(2, Nhars + 1):
+        if _harmonic_hits_line(h * fsig, fline, fsamp / n):
+            continue
         cols.extend([np.cos(h * wt), np.sin(h * wt)])
 
     n_nearest = int(round(fsig / fline))
@@ -263,7 +276,7 @@ def build_fit_cache(fsamp, fsig, fline, n, Nhars, use_hann=True, chunk_periods=0
 class ComplexEllipse:
     """
     Represents an ellipse parameterized by counter-rotating complex amplitudes.
-    Optimized for R2F converter signal processing.
+    Optimized for DualFreqBridge signal processing.
     """
     eta_o: complex
     eta_ccw: complex

@@ -5,6 +5,7 @@ class CFG:
     k1= 'STD'
     std = { 'TZAGAIN': 4,
             'SAMPCOUNT': 300000,
+            'NPERIODS': 20,   # >0: sampcount = NPERIODS*fsamp/FSIG (overrides SAMPCOUNT)
             'NHARS': 9,
             'NPTS': 8,
             'MODOFF': 0,
@@ -25,17 +26,18 @@ class CFG:
             'DUTPRESET': '1 MOhm',
             'V2AMPSTART': 5.0,
             'V1AMPMAX': 6.0,
+            'QHRVMAX': 6.2,   # Vpp limit across the QHR branch (front panel)
             'MODDEPTH': 0.012}
 
     def __init__(self):
-        self.fname = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'R2FLight.ini')
+        self.fname = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'DualFreqBridge.ini')
         self.cp = cp.ConfigParser()
         self.cp.read(self.fname)
         # keys actually present in the ini file at load time, before any
         # getxxxkey() call below silently auto-fills a missing one from
         # CFG.std -- lets callers distinguish "the user put this in the ini
         # themselves" from "this is just today's auto-filled default"
-        # (see R2FLight.pyw's V1AMPMAX auto-default-on-preset-change logic)
+        # (see DualFreqBridge.pyw's V1AMPMAX auto-default-on-preset-change logic)
         self._explicit_keys = set(self.cp[CFG.k1].keys()) if CFG.k1 in self.cp else set()
 
     def was_explicitly_set(self, k2):

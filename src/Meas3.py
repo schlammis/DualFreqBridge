@@ -10,7 +10,7 @@ import threading
 import traceback
 import numpy as np
 import pyvisa
-import R2FLightAux
+import DualFreqBridgeAux
 import CustomData
 import re
 
@@ -61,6 +61,7 @@ class Meas(QObject):
         self.maxco=1200*2
         self._stop_requested = False
         self.modulation = True
+        self.qhr_limit = None   # (channel 1|2, max Vpp) -- set by the GUI, see prepForMeas
         self._connect_to_instruments()
         self.oldf=-1
         self.precmd()
@@ -200,7 +201,17 @@ class Meas(QObject):
         self._scpi_write(self.dvm, 'dvm', 'ACQ3:VOLT 3,DIFF,DC,TIME,(@101:102)')
         self._scpi_write(self.dvm, 'dvm', 'ACQ3:VOLT 0.3,DIFF,DC,TIME,(@103)')
 
-        self.sampcount = self.par.cfg.getintkey('SAMPCOUNT')
+        # NPERIODS > 0: acquire a fixed number of signal periods per point,
+        # so the record length scales with FSIG (e.g. 20 periods = 2 s at
+        # 10 Hz, 12.6 ms at 1592 Hz). NPERIODS = 0 falls back to the fixed
+        # SAMPCOUNT. FSIG is read from the ini rather than self.fsig, which
+        # storeV() only sets after this runs.
+        nperiods = self.par.cfg.getintkey('NPERIODS')
+        if nperiods > 0:
+            fsig = self.par.cfg.getfloatkey('FSIG')
+            self.sampcount = int(round(nperiods * self.fsamp / fsig))
+        else:
+            self.sampcount = self.par.cfg.getintkey('SAMPCOUNT')
         self.settle_time = self.par.cfg.getfloatkey('SETTLE')
         self.save_raw = bool(self.par.cfg.getintkey('SAVERAW'))
         self._scpi_write(self.dvm, 'dvm', 'SAMP3:RATE {0:8.2f},(@101:103)'.format(self.fsamp))
@@ -266,6 +277,17 @@ class Meas(QObject):
         self.V2 = self.V2c
         V1amp   = np.abs(self.V1)
         V2amp   = np.abs(self.V2)
+        # hard QHR interlock: never send more than the front-panel limit to
+        # the channel driving the QHR, whatever the servo/probe/ellipse
+        # asked for (the GUI already sizes the large voltage below it)
+        if self.qhr_limit is not None:
+            ch, vmax = self.qhr_limit
+            if ch == 1 and V1amp > vmax:
+                self.par.myprint(f'QHR LIMIT: V1 {V1amp:.4f} Vpp > {vmax:g} Vpp -- clamped')
+                V1amp = vmax
+            elif ch == 2 and V2amp > vmax:
+                self.par.myprint(f'QHR LIMIT: V2 {V2amp:.4f} Vpp > {vmax:g} Vpp -- clamped')
+                V2amp = vmax
         V1phase = np.angle(self.V1)/np.pi*180
         V2phase = np.angle(self.V2)/np.pi*180
         self.write1dbg('SOUR1:VOLT {0:8.4f}'.format(V1amp))
