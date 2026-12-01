@@ -61,7 +61,7 @@ class Meas(QObject):
         self.maxco=1200*2
         self._stop_requested = False
         self.modulation = True
-        self.qhr_limit = None   # (channel 1|2, max Vpp) -- set by the GUI, see prepForMeas
+        self.qhr_limit = None   # (channel 1|2, max V peak) -- set by the GUI, see prepForMeas
         self._connect_to_instruments()
         self.oldf=-1
         self.precmd()
@@ -216,7 +216,12 @@ class Meas(QObject):
         self.save_raw = bool(self.par.cfg.getintkey('SAVERAW'))
         self._scpi_write(self.dvm, 'dvm', 'SAMP3:RATE {0:8.2f},(@101:103)'.format(self.fsamp))
         self._scpi_write(self.dvm, 'dvm', 'SAMP3:COUN {0},(@101:103)'.format(self.sampcount))
-        self._scpi_write(self.dvm, 'dvm', 'INP3:COUP DC,(@101:103)')
+        # V1/V2 (101/102) stay DC coupled: their ratio is the measurement and
+        # an AC-coupling high-pass would add gain/phase error at FSIG. The
+        # detector V3 (103) is AC coupled -- it only has to see the null, and
+        # its transfer function is calibrated out by the eta3 regression.
+        self._scpi_write(self.dvm, 'dvm', 'INP3:COUP DC,(@101:102)')
+        self._scpi_write(self.dvm, 'dvm', 'INP3:COUP AC,(@103)')
         # channel 103 (V3) is the trigger master (bus/software-triggered);
         # 101/102 (V1/V2) slave directly off 103's own trigger instead of
         # each independently watching the bus event, per the DAQM909A
@@ -283,10 +288,10 @@ class Meas(QObject):
         if self.qhr_limit is not None:
             ch, vmax = self.qhr_limit
             if ch == 1 and V1amp > vmax:
-                self.par.myprint(f'QHR LIMIT: V1 {V1amp:.4f} Vpp > {vmax:g} Vpp -- clamped')
+                self.par.myprint(f'QHR LIMIT: V1 {V1amp:.4f} V pk > {vmax:g} V pk -- clamped')
                 V1amp = vmax
             elif ch == 2 and V2amp > vmax:
-                self.par.myprint(f'QHR LIMIT: V2 {V2amp:.4f} Vpp > {vmax:g} Vpp -- clamped')
+                self.par.myprint(f'QHR LIMIT: V2 {V2amp:.4f} V pk > {vmax:g} V pk -- clamped')
                 V2amp = vmax
         V1phase = np.angle(self.V1)/np.pi*180
         V2phase = np.angle(self.V2)/np.pi*180

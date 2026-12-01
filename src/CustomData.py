@@ -15,6 +15,10 @@ IMPEDANCE_PRESETS = {
     # quantized Hall resistance on the i=2 plateau: R_K/2 = h/(2e^2),
     # exact in the 2019 SI (h, e fixed) -- 12906.4037... Ohm
     'QHR k=2': ('R', 6.62607015e-34 / (2 * 1.602176634e-19**2)),
+    # ordinary ~12.9 kOhm resistor standing in for the QHR: same nominal
+    # value, but NOT subject to the QHR current limit (that only applies
+    # to labels starting with 'QHR')
+    'fake QHR': ('R', 6.62607015e-34 / (2 * 1.602176634e-19**2)),
 }
 
 

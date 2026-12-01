@@ -26,8 +26,13 @@ class CFG:
             'DUTPRESET': '1 MOhm',
             'V2AMPSTART': 5.0,
             'V1AMPMAX': 6.0,
-            'QHRVMAX': 6.2,   # Vpp limit across the QHR branch (front panel)
-            'MODDEPTH': 0.012}
+            'QHRIMAX': 240.0,  # uA peak limit through the real QHR (front panel)
+            'MODDEPTH': 0.012,  # live value in V -- reset at every Start to MODFRAC*|V1|
+            'MODFRAC': 0.0025,  # modulation depth as a fraction of |V1| (0.0025 = 0.25%)
+            'MODSNRMAX': 40.0,     # shrink MODDEPTH when V3 modulation SNR exceeds this ...
+            'MODSNRTARGET': 15.0,
+            'REUSEV1': 1,   # 1: Start reuses the last settled V1 if REF/DUT/fsig/V2 are unchanged
+            'BALKEY': ''}   # set by the program: REF|DUT|fsig|V2 the stored V1 values converged for  # ... down toward this SNR (keep well above the grow threshold 5)
 
     def __init__(self):
         self.fname = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'DualFreqBridge.ini')

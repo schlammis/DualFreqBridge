@@ -9,7 +9,7 @@ import pyvisa
 
 import mplwidget
 import numpy as np
-from matplotlib.colors import to_rgb
+from matplotlib.colors import to_rgb, LinearSegmentedColormap
 from matplotlib.lines import Line2D
 import spectral3
 from Meas3 import Meas
@@ -19,6 +19,7 @@ import DualFreqBridgeAux
 from TZA import TZA
 import mystat
 
+from PyQt5.QtGui import QFontDatabase
 from PyQt5.QtCore import (
     QMutex,
     QThread,
@@ -75,6 +76,10 @@ class MainWindow(QMainWindow):
     # factor as _MODDEPTH_SHRINK_FLOOR, just inverted) whenever the
     # modulation falls below this multiple of the noise floor
     _MODDEPTH_MIN_SNR = 5.0
+    # SNR-driven shrink (see onNewData): above ini MODSNRMAX the dither is
+    # larger than the regression needs, so cut it toward ini MODSNRTARGET
+    # (keep it well above _MODDEPTH_MIN_SNR -- margin against noise
+    # fluctuations pushing it straight back up)
     # "adjust V1 (null eta3)" damping: only move this fraction of the way
     # from the current V1 to the freshly self-calibrated target each cycle,
     # instead of jumping straight there. Observed 11/24: with a full
@@ -128,15 +133,16 @@ class MainWindow(QMainWindow):
     # below this the dither is too small for the eta1/eta3 regression to see
     # over noise (confirmed 11/24: stuck at 0.00024 V -- 50x below this --
     # produced a degenerate, near-1D eta3 scatter and a wildly noisy fit)
-    _MODDEPTH_ABS_MIN = 0.1 * DualFreqBridgeConfig.CFG.std['MODDEPTH']
-    # upper bound on MODDEPTH, scaled to how large V1 itself currently is.
-    # 0.012 V (the default) is a sensible dither when V1 is several volts,
-    # as in the 11/24 run -- but the same absolute dither would be a much
-    # larger, proportionally riskier swing once V1 drops below ~1 V, so use
-    # a 10x smaller ceiling down there (see _moddepth_ceiling()).
-    _MODDEPTH_CEIL_HIGH = 0.012
-    _MODDEPTH_CEIL_LOW = 0.0012
-    _MODDEPTH_CEIL_VTHRESH = 1.0
+    # The modulation depth is a FRACTION of |V1| (ini MODFRAC, e.g. 0.0025
+    # = 0.25%): its ceiling -- and the value every Start resets it to -- is
+    # MODFRAC*|V1|, and the auto-shrink floor is _MODFRAC_FLOOR_RATIO of
+    # that. (Replaces the old fixed 0.012 V / 0.0012 V step at |V1| = 1 V,
+    # which gave very different relative dithers depending on REF/DUT and
+    # the QHR current limit.) MODDEPTH itself stays the live absolute value
+    # in volts that the auto-shrink/grow logic adjusts and Meas3 applies.
+    # Never below 2 LSB of the generator's 4-decimal amplitude setting.
+    _MODFRAC_FLOOR_RATIO = 0.05
+    _MODDEPTH_LSB_MIN = 0.0002
     # how many consecutive cycles must have a stable TZA gain and a
     # well-centered (zero-straddling) ellipse before run*.dat/raw*.dat start
     # recording -- keeps the gain-hunting/servo burn-in out of the saved files
@@ -162,9 +168,15 @@ class MainWindow(QMainWindow):
     # never silently clobber that again
     _V1AMPMAX_PRESET_DEFAULT = 6.2
 
-    # QHR voltage limit (front-panel "QHR max", ini QHRVMAX, in Vpp like
-    # every other generator amplitude here -- VOLT:UNIT VPP in Meas3):
-    # the large voltage is chosen so the QHR's branch sits this fraction
+    # QHR current limit (front-panel "QHR max current", ini QHRIMAX, in uA
+    # peak). It is turned into a voltage limit on the generator channel
+    # driving the real QHR: V_max = I_pk * R_QHR. The generator is commanded
+    # in VPP (Meas3) but with its default 50 Ohm load setting into the
+    # high-Z bridge, so the real output is doubled: the number sent is the
+    # actual peak amplitude (confirmed: V2 set to 6.2 is measured by the
+    # DVM fit as a 6.2012 V amplitude). Only presets whose label starts
+    # with 'QHR' count as a real QHR; 'fake QHR' (a plain 12.9 kOhm
+    # resistor) is exempt. The large voltage is chosen so the QHR's branch sits this fraction
     # below the limit, minus the worst-case swing the modulation ellipse
     # (MODDEPTH ceiling) plus the V1 exploration probe (0.5*MODDEPTH) can
     # add on top -- but only when the QHR is on the modulated V1 (DUT)
@@ -209,6 +221,7 @@ class MainWindow(QMainWindow):
         self.v1amp_cross = self.cfg.getfloatkey('V1AMP_CROSS')
         self.v1ang_cross = self.cfg.getfloatkey('V1ANG_CROSS')
         self.v2amp = self.cfg.getfloatkey('V2AMPSTART')  # recomputed at Start by _compute_balance_v1v2()
+        self._balance_key = None  # REF|DUT|fsig|V2 of the current run -- set at Start, see BALKEY
         self.mytext = []
         self.mytextmaxlen = 1000
         self._pending_log_lines = []  # myprint() lines not yet written, if the .LOG file was locked
@@ -301,6 +314,8 @@ class MainWindow(QMainWindow):
         self.output = QTextEdit(self)
         self.output.resize(540, 200)
         self.output.setReadOnly(True)
+        # monospace so column-aligned output (eta lines, the SNR gauge) lines up
+        self.output.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
 
         self.cfgWidget, self.cfgFields = self._build_config_widget()
 
@@ -403,16 +418,18 @@ class MainWindow(QMainWindow):
         self.laRatio = QLabel()
         vlayout.addWidget(self.laRatio)
 
-        vlayout.addWidget(QLabel('QHR max voltage:'))
+        vlayout.addWidget(QLabel('QHR max current:'))
         self.sbQhrMax = QDoubleSpinBox()
-        self.sbQhrMax.setRange(0.01, 10.0)
-        self.sbQhrMax.setDecimals(3)
-        self.sbQhrMax.setSingleStep(0.1)
-        self.sbQhrMax.setSuffix(' Vpp')
-        self.sbQhrMax.setValue(self.cfg.getfloatkey('QHRVMAX'))
-        self.sbQhrMax.setToolTip('Upper limit for the generator amplitude across the QHR branch.\n'
-                                 'The large voltage (V2AMPSTART) is reduced at Start so the QHR\n'
-                                 'stays safely below this, including the modulation swing.')
+        self.sbQhrMax.setRange(0.1, 1000.0)
+        self.sbQhrMax.setDecimals(2)
+        self.sbQhrMax.setSingleStep(1.0)
+        self.sbQhrMax.setSuffix(' \u00b5A pk')
+        self.sbQhrMax.setValue(self.cfg.getfloatkey('QHRIMAX'))
+        self.sbQhrMax.setToolTip('Peak current limit through the real QHR (not the fake QHR).\n'
+                                 'Sets the maximum generator voltage on the QHR channel\n'
+                                 '(amplitude = I_pk * R_QHR). The large voltage (V2AMPSTART) is\n'
+                                 'reduced at Start so the QHR stays safely below this,\n'
+                                 'including the modulation swing.')
         vlayout.addWidget(self.sbQhrMax)
         self.laQhr = QLabel()
         self.laQhr.setWordWrap(True)
@@ -569,10 +586,11 @@ class MainWindow(QMainWindow):
             if kind == 'float':
                 if key == 'MODDEPTH':
                     old_val = self.cfg.getfloatkey('MODDEPTH')
-                    if val < self._MODDEPTH_ABS_MIN:
+                    vmin = self._moddepth_min()
+                    if val < vmin:
                         self.myprint(f'Config: MODDEPTH {val:g} V is below the minimum useful dither '
-                                     f'({self._MODDEPTH_ABS_MIN:.5f} V) -- clamped up instead')
-                        val = self._MODDEPTH_ABS_MIN
+                                     f'({vmin:.5f} V) -- clamped up instead')
+                        val = vmin
                     ceiling = self._moddepth_ceiling()
                     if val > ceiling:
                         self.myprint(f'Config: MODDEPTH {val:g} V exceeds the {ceiling:.5f} V ceiling for '
@@ -755,6 +773,35 @@ class MainWindow(QMainWindow):
                                       f'not-yet-centered offset) would exceed {self._TZA_AUTOSTEP_THRESHOLD:g} V '
                                       f'after the next gain step -- holding TZA gain until it centers further')
 
+            # Counterpart of the noise-starved growth above: if nothing else
+            # touched gain or MODDEPTH this cycle and the modulation stands
+            # far above the single-point noise (> ini MODSNRMAX), shrink
+            # it toward ini MODSNRTARGET -- a smaller dither disturbs the
+            # bridge (and the QHR current) less. Target sits well between
+            # the grow threshold and the shrink trigger so the two can't
+            # ping-pong; per-cycle cut capped at _MODDEPTH_SHRINK_FLOOR and
+            # never below this run's _moddepth_floor.
+            snr = v3_fluct_peak / v3_err_pt if v3_err_pt > 0 else float('nan')
+            snr_max = self.cfg.getfloatkey('MODSNRMAX')
+            snr_target = self.cfg.getfloatkey('MODSNRTARGET')
+            if (v3_err_pt > 0
+                    and self.cfg.getintkey('TZAGAIN') == tza_gain
+                    and self.cfg.getfloatkey('MODDEPTH') == moddepth_before):
+                if snr > snr_max:
+                    k = max(snr_target / snr, self._MODDEPTH_SHRINK_FLOOR)
+                    new_moddepth = max(moddepth_before * k, self._moddepth_floor)
+                    if new_moddepth < moddepth_before * 0.99:
+                        self.myprint(f'V3 modulation SNR {snr:.0f} > {snr_max:g} -- '
+                                      f'reducing modulation depth from {moddepth_before:.5f} V to '
+                                      f'{new_moddepth:.5f} V (target SNR {snr_target:g}, '
+                                      f'floor {self._moddepth_floor:.5f} V)')
+                        self._set_moddepth(new_moddepth)
+
+            if np.isfinite(snr):
+                for gline in self._snr_gauge(snr, self._MODDEPTH_MIN_SNR, snr_target, snr_max,
+                                             moddepth_before, self.cfg.getfloatkey('MODDEPTH')):
+                    self.myprint(gline)
+
         self.allData.add_point(line)
 
         # "Settled" = TZA gain and modulation depth didn't just change AND
@@ -774,6 +821,11 @@ class MainWindow(QMainWindow):
         if settled and self._settle_count == self._SETTLE_CYCLES_REQUIRED:
             self.myprint('Bridge settled (TZA gain stable, ellipse well-centered) -- '
                           'now recording to run/raw files')
+        if settled and self.cfg.getstrkey('BALKEY') != self._balance_key:
+            # V1AMP_/V1ANG_ in the ini (kept current by _update_v1amp_label)
+            # are now converged values for this REF/DUT/fsig/V2 -- tag them
+            # so the next Start with the same setup can reuse them
+            self.cfg.setstrkey('BALKEY', self._balance_key)
 
         if settled:
             try:
@@ -1040,8 +1092,14 @@ class MainWindow(QMainWindow):
         two V1 centers is currently smaller (the more conservative choice,
         since both states share one MODDEPTH)."""
         v1amp = min(self.v1amp_straight, self.v1amp_cross)
-        return (self._MODDEPTH_CEIL_HIGH if v1amp >= self._MODDEPTH_CEIL_VTHRESH
-                else self._MODDEPTH_CEIL_LOW)
+        return max(self.cfg.getfloatkey('MODFRAC') * v1amp, self._MODDEPTH_LSB_MIN)
+
+    def _moddepth_min(self):
+        """Smallest useful MODDEPTH: _MODFRAC_FLOOR_RATIO of the ceiling --
+        below that the dither is too small for the eta1/eta3 regression to
+        see over noise (confirmed 11/24: 50x below the ceiling gave a
+        degenerate, near-1D eta3 scatter and a wildly noisy fit)."""
+        return max(self._MODFRAC_FLOOR_RATIO * self._moddepth_ceiling(), self._MODDEPTH_LSB_MIN)
 
     def _set_moddepth(self, value):
         """Set MODDEPTH, rounded to 4 decimal places -- the signal generator
@@ -1139,16 +1197,85 @@ class MainWindow(QMainWindow):
 
         self.v2amp = v2amp
         self.v2ang = 0.0
-        # both switch states start from the same theoretical estimate --
-        # only live data (onNewData's "adjust V1") is allowed to split them
-        # apart from here
-        self.v1amp_straight = self.v1amp_cross = abs(V1)
-        self.v1ang_straight = self.v1ang_cross = np.degrees(np.angle(V1))
         self.myprint(f'Balance estimate: V1 = {V1.real:+.4f}{V1.imag:+.4f}j V '
-                     f'({self.v1amp_straight:.4f} V, {self.v1ang_straight:.4f} deg)   '
+                     f'({abs(V1):.4f} V, {np.degrees(np.angle(V1)):.4f} deg)   '
                      f'V2 = {V2.real:+.4f}{V2.imag:+.4f}j V')
+
+        # Reuse the last run's converged V1 (straight and cross) if it was
+        # obtained under exactly the same conditions: same REF/DUT presets,
+        # fsig and V2. BALKEY is written to the ini only once a run has
+        # settled (see onNewData), and cleared whenever a fresh estimate is
+        # used, so a stale/unconverged V1 is never picked up. Disable with
+        # ini REUSEV1 = 0.
+        self._balance_key = (f'{self.cfg.getstrkey("REFPRESET")}|{self.cfg.getstrkey("DUTPRESET")}|'
+                             f'{self.fsig:.6g}|{v2amp:.4f}')
+        if (self.cfg.getintkey('REUSEV1')
+                and self.cfg.getstrkey('BALKEY') == self._balance_key):
+            self.v1amp_straight = self.cfg.getfloatkey('V1AMP_STRAIGHT')
+            self.v1ang_straight = self.cfg.getfloatkey('V1ANG_STRAIGHT')
+            self.v1amp_cross = self.cfg.getfloatkey('V1AMP_CROSS')
+            self.v1ang_cross = self.cfg.getfloatkey('V1ANG_CROSS')
+            self.myprint(f'Same REF/DUT/fsig/V2 as the last settled run -- reusing its V1: '
+                         f'straight {self.v1amp_straight:.6f} V {self.v1ang_straight:+.5f} deg, '
+                         f'cross {self.v1amp_cross:.6f} V {self.v1ang_cross:+.5f} deg')
+        else:
+            # both switch states start from the same theoretical estimate --
+            # only live data (onNewData's "adjust V1") is allowed to split
+            # them apart from here
+            self.v1amp_straight = self.v1amp_cross = abs(V1)
+            self.v1ang_straight = self.v1ang_cross = np.degrees(np.angle(V1))
+            self.cfg.setstrkey('BALKEY', '')
         self._update_v1amp_label()
         self._update_angle_label()
+
+    @staticmethod
+    def _snr_gauge(snr, snr_min, snr_target, snr_max, md_before, md_after, width=64):
+        """Three ASCII lines (plain ASCII: the .LOG file is written in the
+        system codepage) showing this cycle's V3 modulation SNR against the
+        grow threshold, the shrink target and the shrink trigger, on a log
+        axis from 1 up to well past snr_max (or past the SNR itself):
+
+        SNR    5        15            40                    >
+             grow |  stay  ^   stay   |       shrink
+                             * 23.4  (MODDEPTH 0.00240 V, unchanged)
+        """
+        xmax = max(4 * snr_max, 1.5 * snr, 10)
+        lx = np.log10(xmax)
+
+        def pos(x):
+            return int(round(np.log10(max(x, 1.0)) / lx * (width - 1)))
+
+        def put(buf, p, s):
+            p = max(0, min(p, width - len(s)))
+            buf[p:p + len(s)] = list(s)
+
+        axis = ['-'] * width
+        axis[-1] = '>'
+        zones = [' '] * width
+        p_lo, p_tg, p_hi = pos(snr_min), pos(snr_target), pos(snr_max)
+        for v, p in ((snr_min, p_lo), (snr_target, p_tg), (snr_max, p_hi)):
+            lab = f'{v:g}'
+            put(axis, p - len(lab) // 2, lab)
+        for word, a, b in (('grow', 0, p_lo), ('stay', p_lo, p_tg),
+                           ('stay', p_tg, p_hi), ('shrink', p_hi, width)):
+            if b - a > len(word) + 1:
+                put(zones, (a + b) // 2 - len(word) // 2, word)
+        zones[p_lo] = zones[p_hi] = '|'
+        zones[p_tg] = '^'
+
+        if md_after > md_before * 1.001:
+            act = f'grown {md_before:.5f} -> {md_after:.5f} V'
+        elif md_after < md_before * 0.999:
+            act = f'shrunk {md_before:.5f} -> {md_after:.5f} V'
+        else:
+            act = f'{md_after:.5f} V, unchanged'
+        marker = [' '] * width
+        p = pos(snr)
+        marker[p] = '*'
+        mline = ''.join(marker[:p + 1]) + f' SNR {snr:.1f}  (MODDEPTH {act})'
+        pre = 'SNR  '
+        return [pre + ''.join(axis), ' ' * len(pre) + ''.join(zones).rstrip(),
+                ' ' * len(pre) + mline]
 
     def _qhr_side(self):
         """Which generator channel drives the QHR: 1 (V1, QHR is the DUT),
@@ -1167,39 +1294,42 @@ class MainWindow(QMainWindow):
             return 2, z_ref / z_max
         return None, None
 
-    def _qhr_headroom(self, side):
-        """Volts (pp) kept free above the QHR branch's center amplitude:
-        a fixed fraction of the limit, plus -- on the modulated V1 side
-        only -- the largest ellipse semi-major axis (MODDEPTH ceiling) and
-        the exploration probe on top of it."""
-        vmax = self.cfg.getfloatkey('QHRVMAX')
-        headroom = self._QHR_SAFETY_FRAC * vmax
+    def _qhr_resistance(self, side):
+        label = self.cfg.getstrkey('DUTPRESET' if side == 1 else 'REFPRESET')
+        return CustomData.IMPEDANCE_PRESETS[label][1]
+
+    def _qhr_vmax(self, side):
+        """Generator amplitude (V peak, = the value sent, see the QHRIMAX
+        comment at the top) that drives the QHRIMAX peak current through
+        the QHR: V = I_pk * R_QHR."""
+        return self.cfg.getfloatkey('QHRIMAX') * 1e-6 * self._qhr_resistance(side)
+
+    def _qhr_center_max(self, side):
+        """Largest allowed center amplitude (V peak) on the QHR channel:
+        _QHR_SAFETY_FRAC below the limit, and -- on the modulated V1 side
+        only -- also leaving room for the largest ellipse semi-major axis
+        (MODFRAC*|V1|) plus the exploration probe on top of it."""
+        v = (1 - self._QHR_SAFETY_FRAC) * self._qhr_vmax(side)
         if side == 1:
-            headroom += (1 + self._V1_PROBE_SIZE_FRAC) * self._MODDEPTH_CEIL_HIGH
-        return headroom
+            v /= 1 + (1 + self._V1_PROBE_SIZE_FRAC) * self.cfg.getfloatkey('MODFRAC')
+        return v
 
     def _large_voltage(self):
         """V2AMPSTART, reduced if needed so the QHR branch stays below
-        QHRVMAX by _qhr_headroom()."""
+        the QHRIMAX-derived voltage limit (see _qhr_center_max())."""
         v_large = self.cfg.getfloatkey('V2AMPSTART')
         side, share = self._qhr_side()
         if side is None:
             return v_large
-        vmax = self.cfg.getfloatkey('QHRVMAX')
-        v_qhr_allowed = vmax - self._qhr_headroom(side)
-        if v_qhr_allowed <= 0:
-            self.myprint(f'WARNING: QHR max {vmax:g} Vpp leaves no room for the modulation '
-                         f'headroom ({self._qhr_headroom(side):.4f} Vpp) -- raise the limit')
-            v_qhr_allowed = 0.5 * vmax
-        return min(v_large, v_qhr_allowed / share)
+        return min(v_large, self._qhr_center_max(side) / share)
 
     def _qhr_limit(self):
-        """(channel, Vpp limit) for Meas3's hard clamp, or None."""
+        """(channel, V peak limit) for Meas3's hard clamp, or None."""
         side, _ = self._qhr_side()
-        return None if side is None else (side, self.cfg.getfloatkey('QHRVMAX'))
+        return None if side is None else (side, self._qhr_vmax(side))
 
     def _on_qhr_max_changed(self, value):
-        self.cfg.setfloatkey('QHRVMAX', value)
+        self.cfg.setfloatkey('QHRIMAX', value)
         self._update_qhr_label()
 
     def _update_qhr_label(self):
@@ -1207,14 +1337,14 @@ class MainWindow(QMainWindow):
             return
         side, share = self._qhr_side()
         if side is None:
-            self.laQhr.setText('(no QHR selected -- limit not used)')
+            self.laQhr.setText('(no real QHR selected -- limit not used)')
             return
         v_qhr = self._large_voltage() * share
-        r_qhr = CustomData.IMPEDANCE_PRESETS[
-            self.cfg.getstrkey('DUTPRESET' if side == 1 else 'REFPRESET')][1]
-        v_rms = v_qhr / (2 * np.sqrt(2))
-        self.laQhr.setText(f'QHR on V{side}: {v_qhr:.4f} Vpp\n'
-                           f'= {v_rms:.4f} V rms, {v_rms / r_qhr * 1e6:.3f} \u00b5A rms')
+        r_qhr = self._qhr_resistance(side)
+        i_pk = v_qhr / r_qhr * 1e6
+        vlim = self._qhr_vmax(side)
+        self.laQhr.setText(f'QHR on V{side}: {v_qhr:.4f} V pk, {i_pk:.2f} \u00b5A pk\n'
+                           f'limit {vlim:.4f} V pk')
 
     def _nominal_ratio_prefactor(self):
         """The clean nominal design ratio (10, j, 0.1j, ... via
@@ -1334,7 +1464,7 @@ class MainWindow(QMainWindow):
         self._v1_probe_scale_straight = 1.0
         self._v1_probe_scale_cross = 1.0
         # auto-shrink (see onNewData's TZA auto-step) never takes MODDEPTH
-        # below 10% of the shipped default -- keeps the ellipse from
+        # below _MODFRAC_FLOOR_RATIO of this run's ceiling -- keeps the ellipse from
         # collapsing to nothing, which would starve the eta1/eta3 regression
         # of the spread it needs for a good fit. Deliberately NOT 10% of
         # whatever MODDEPTH currently is: that value may itself already be
@@ -1347,8 +1477,6 @@ class MainWindow(QMainWindow):
         # (MODDEPTH itself is fully reset to the current ceiling further
         # below, once V1's amplitude for this run is known -- see
         # _compute_balance_v1v2 and the MODDEPTH reset right after it.)
-        self._moddepth_floor = self._MODDEPTH_ABS_MIN
-
         self._armed = True
 
         ref_preset = self.cfg.getstrkey('REFPRESET')
@@ -1374,15 +1502,16 @@ class MainWindow(QMainWindow):
         # for its full ~30 minute duration -- the SNR-growth safeguard below
         # only grows MODDEPTH when the regression is actually noise-starved,
         # which it wasn't (gain had room to compensate), so nothing ever
-        # pushed it back up on its own. _moddepth_floor (not _MODDEPTH_ABS_MIN)
+        # pushed it back up on its own. _moddepth_floor
         # is skipped here: it's the shrink-for-headroom floor, not relevant
         # until the TZA auto-step logic actually needs to shrink again.
         ceiling = self._moddepth_ceiling()
+        self._moddepth_floor = self._moddepth_min()
         old_moddepth = self.cfg.getfloatkey('MODDEPTH')
-        if abs(old_moddepth - ceiling) > 1e-4:
-            self.myprint(f'MODDEPTH reset from {old_moddepth:.5f} V to the {ceiling:.5f} V ceiling '
-                         f'for the current V1 amplitude')
-            self._set_moddepth(ceiling)
+        self.myprint(f'MODDEPTH set to {ceiling:.5f} V = {self.cfg.getfloatkey("MODFRAC")*100:g}% of '
+                     f'|V1| = {min(self.v1amp_straight, self.v1amp_cross):.4f} V '
+                     f'(was {old_moddepth:.5f} V; auto-shrink floor {self._moddepth_floor:.5f} V)')
+        self._set_moddepth(ceiling)
         self._create_run_files()
         self.buStart.setEnabled(False)
         self.buStop.setEnabled(True)
@@ -1518,6 +1647,9 @@ class MainWindow(QMainWindow):
         for i in range(2):
             for j in range(2):
                 plots[i, j].canvas.draw()
+
+    # v1fit tab: observed-V1 history colored oldest (dark red) -> newest (white)
+    _V1HIST_CMAP = LinearSegmentedColormap.from_list('v1hist', ['darkred', 'white'])
 
     @staticmethod
     def _shade_color(color, t):
@@ -1808,7 +1940,11 @@ class MainWindow(QMainWindow):
             ax.contourf(XX, YY, mag, levels=20, cmap='viridis')
             self._draw_null_line(ax, re_coeffs, xlim, 'white', 'Re(eta3)=0')
             self._draw_null_line(ax, im_coeffs, xlim, '0.3', 'Im(eta3)=0')
-            ax.plot(xs, ys, 'o', color='tab:red', label='observed V1')
+            # oldest = dark red -> newest = white (history is in time order);
+            # thin dark edge keeps the white end visible on the light map
+            ax.scatter(xs, ys, c=np.linspace(0, 1, len(xs)), cmap=self._V1HIST_CMAP,
+                       vmin=0, vmax=1, s=36, edgecolors='0.2', linewidths=0.6,
+                       zorder=3, label='observed V1 (dark=old, white=new)')
             ax.plot([xt], [yt], '*', color='tab:orange', markersize=12, label='solved null')
             ax.set_xlim(xlim)
             ax.set_ylim(ylim)
@@ -1832,7 +1968,9 @@ class MainWindow(QMainWindow):
         scrollbar = self.output.verticalScrollBar()
         at_bottom = scrollbar.value() >= scrollbar.maximum() - 2
         old_value = scrollbar.value()
-        self.output.setText('\n'.join(self.mytext))
+        # plain text: never let Qt guess "rich text" and collapse the
+        # spaces the SNR gauge's alignment depends on
+        self.output.setPlainText('\n'.join(self.mytext))
         scrollbar.setValue(scrollbar.maximum() if at_bottom else old_value)
 
     def replot(self):
